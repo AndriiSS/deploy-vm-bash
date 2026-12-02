@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+
+# Exit immediately if a command fails, if an uninitialised variable is used,
+# or if a hidden command in a pipeline fails.
+set -euo pipefail
+
+# 1. Enforce root execution
+if [[ $EUID -ne 0 ]]; then
+   echo "Error: This script must be run as root or with sudo." >&2
+   exit 1
+fi
+
+# 2. Define Immutable Variables
+#
+## Provide VM name as the 1st parameter to this script
+#
+VM_NAME="${1:-U26}"
+IMAGENAME="resolute-server-cloudimg-amd64v3.img"
+VMSOURCE="https://cloud-images.ubuntu.com/resolute/current/${IMAGENAME}"
+IMAGEDIR="/var/lib/libvirt/images/${VM_NAME}"
+IMAGE_PATH="${IMAGEDIR}/${IMAGENAME}"
+TARGET_DISK_SIZE="20G" # Absolute size allocation for safe reruns
+
+echo "=== Starting KVM Deployment Pipeline for ${VM_NAME} ==="
+
+# 3. Guard: Check if the VM definition already exists in libvirt
+if virsh dominfo "${VM_NAME}" &>/dev/null; then
+    echo "Error: A virtual machine named '${VM_NAME}' is already defined." >&2
+    exit 1
+fi
+
+# 4. Automated Network Guard: Ensure the default NAT switch is active
+if virsh net-info default &>/dev/null; then
+    # Check if the network is currently marked as inactive
+    if virsh net-list --inactive | grep -q "default"; then
+        echo "[*] Default libvirt network found inactive. Activating..."
+        virsh net-start default
+        virsh net-autostart default
+    fi
+else
+    echo "Error: The 'default' libvirt network definition is missing completely." >&2
+    exit 1
+fi
+
+# 5. Idempotency: Only download the image if it doesn't already exist locally
+if [[ ! -f "${IMAGE_PATH}" ]]; then
+    echo "[1/4] Downloading cloud image..."
+    wget --progress=dot:giga -O "${IMAGE_PATH}" "${VMSOURCE}"
+else
+    echo "[1/4] Base image found at ${IMAGE_PATH}. Skipping download."
+fi
+
+# 6. Lock down file access bits
+echo "[2/4] Hardening file permission masks..."
+chmod 640 "${IMAGE_PATH}"
+
+# 7. Resize the thin-provisioned disk using absolute sizing
+echo "[3/4] Ensuring virtual disk boundary is set to ${TARGET_DISK_SIZE}..."
+qemu-img resize "${IMAGE_PATH}" "${TARGET_DISK_SIZE}"
+
+# 8. Provision the VM framework and pass control to the console
+echo "[4/4] Registering and launching VM..."
+## Provide public ssh key via "clouduser-ssh-key="
+## privide password for the root user in "rp" file
+virt-install \
+  --name "${VM_NAME}" \
+  --memory 4096 \
+  --vcpus 2 \
+  --disk path="${IMAGE_PATH}",format=qcow2,bus=virtio \
+  --import \
+  --os-variant ubuntu24.04 \
+  --boot uefi \
+  --network network=default,model=virtio \
+  --graphics none \
+  --console pty,target.type=serial \
+  --cloud-init root-password-file=rp,disable=on,clouduser-ssh-key=/home/andrii/.ssh/id_ed25519.pub,network-config=./netplan/"${VM_NAME}".yml
+
+
